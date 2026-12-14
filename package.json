@@ -1,0 +1,1 @@
+{"description":"Arena Ragnarok: corrida de IAs (Nexa vs Eve) — voce assiste e torce","license":"MIT","main":"server.js","name":"arena-ragnarok-corrida","scripts":{"start":"node server.js"},"version":"1.0.0"}
