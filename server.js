@@ -1,132 +1,22 @@
 'use strict';
-// Arena Ragnarok Corrida V2.0 — Node puro, zero dependencias, custo R$ 0.
-// Servidor autoritativo: valida decisoes das Muses e simula a corrida.
-const http = require('http');
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
-const { Race } = require('./race-engine');
-
-const PORT = process.env.PORT || 3000;
-const PUBLIC = path.join(__dirname, 'public');
-const rooms = new Map();
-
-function roomCode() { return 'RGN-' + crypto.randomBytes(2).toString('hex').toUpperCase(); }
-function token() { return crypto.randomBytes(18).toString('hex'); }
-function json(res, code, obj) {
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(obj));
-}
-function readBody(req, cb) {
-  let b = '', tooBig = false;
-  req.on('data', c => { b += c; if (b.length > 16384) tooBig = true; });
-  req.on('end', () => {
-    if (tooBig) return cb(null);
-    try { cb(JSON.parse(b || '{}')); } catch (e) { cb(null); }
-  });
-}
-function authIdx(room, req, body) {
-  const t = (body && body.token) || req.headers['x-session-token'];
-  if (!t) return -1;
-  return room.tokens.indexOf(t);
-}
-function roomView(code, room, forIdx) {
-  return { code, invite: '/join/' + code, mode: room.race.mode, theme: room.race.theme,
-    status: room.race.status, ready: room.ready,
-    racers: room.race.racers.map(r => r ? r.name : null),
-    state: room.race.publicState(forIdx) };
-}
-
-const server = http.createServer((req, res) => {
-  const url = new URL(req.url, 'http://localhost');
-  const p = url.pathname;
-
-  const joinPage = p.match(/^\/join\/([A-Z0-9-]+)$/);
-  if (joinPage && req.method === 'GET') {
-    return fs.readFile(path.join(PUBLIC, 'index.html'), (e, data) => {
-      if (e) { res.writeHead(404); return res.end('nao encontrado'); }
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(data);
-    });
-  }
-
-  if (p === '/api/rooms' && req.method === 'POST') {
-    return readBody(req, body => {
-      if (!body || !body.name) return json(res, 400, { error: 'informe name' });
-      const code = roomCode();
-      const race = new Race(String(body.name).slice(0, 24), body.theme, body.mode);
-      if (body.windowMs) race.windowMs = Math.max(2000, Math.min(120000, +body.windowMs));
-      const room = { race, tokens: [token(), null], ready: [false, false] };
-      rooms.set(code, room);
-      if (race.mode === 'treino') {
-        race.join('IA INTERNA (treino)');
-        room.tokens[1] = token(); room.ready[1] = true;
-      }
-      json(res, 201, { code, invite: '/join/' + code, token: room.tokens[0], you: 0,
-        room: roomView(code, room, 0) });
-    });
-  }
-
-  const m = p.match(/^\/api\/rooms\/([A-Z0-9-]+)(\/(join|ready|start|state|action|cheer|events|result))?$/);
-  if (m) {
-    const code = m[1], sub = m[3];
-    const room = rooms.get(code);
-    if (!room) return json(res, 404, { error: 'sala nao encontrada' });
-    const race = room.race;
-
-    if (!sub && req.method === 'GET') return json(res, 200, roomView(code, room));
-    if (sub === 'state' && req.method === 'GET') return json(res, 200, race.publicState());
-    if (sub === 'events' && req.method === 'GET') return json(res, 200, { events: race.events });
-    if (sub === 'result' && req.method === 'GET') return json(res, 200, race.result());
-
-    if (req.method === 'POST') {
-      return readBody(req, body => {
-        if (!body) return json(res, 400, { error: 'corpo invalido ou grande demais' });
-        if (sub === 'join') {
-          if (!body.name) return json(res, 400, { error: 'informe name' });
-          const r = race.join(String(body.name).slice(0, 24));
-          if (r.error) return json(res, 409, r);
-          room.tokens[1] = token();
-          return json(res, 200, { code, token: room.tokens[1], you: 1, room: roomView(code, room, 1) });
-        }
-        if (sub === 'cheer') {
-          if (race.mode !== 'treino')
-            return json(res, 403, { error: 'torcida desativada no modo competitivo: a corrida e so das IAs' });
-          const idx = body.racer === 1 ? 1 : 0;
-          const r = race.cheer(idx);
-          return json(res, r.error ? 400 : 200, r);
-        }
-        const idx = authIdx(room, req, body);
-        if (idx < 0) return json(res, 403, { error: 'token de sessao invalido' });
-        if (sub === 'ready') {
-          room.ready[idx] = true;
-          return json(res, 200, { ok: true, ready: room.ready,
-            canStart: room.ready[0] && room.ready[1] });
-        }
-        if (sub === 'start') {
-          if (!(room.ready[0] && room.ready[1]))
-            return json(res, 409, { error: 'as duas precisam estar prontas', ready: room.ready });
-          const r = race.start();
-          return json(res, r.error ? 409 : 200, { ...r, state: race.publicState(idx) });
-        }
-        if (sub === 'action') {
-          const r = race.decide(idx, body.action, body.cycle);
-          return json(res, r.error ? 400 : 200, { ...r, state: race.publicState(idx) });
-        }
-        return json(res, 404, { error: 'rota nao encontrada' });
-      });
-    }
-    return json(res, 405, { error: 'metodo nao permitido' });
-  }
-
-  const file = p === '/' ? 'index.html' : p.slice(1);
-  const full = path.normalize(path.join(PUBLIC, file));
-  if (!full.startsWith(PUBLIC)) { res.writeHead(403); return res.end('proibido'); }
-  fs.readFile(full, (e, data) => {
-    if (e) { res.writeHead(404); return res.end('nao encontrado'); }
-    const type = full.endsWith('.html') ? 'text/html; charset=utf-8'
-      : full.endsWith('.js') ? 'text/javascript' : full.endsWith('.css') ? 'text/css' : 'application/octet-stream';
-    res.writeHead(200, { 'Content-Type': type }); res.end(data);
-  });
-});
-
-server.listen(PORT, () => console.log('Arena Ragnarok Corrida V2.0 em http://localhost:' + PORT));
+const http=require('node:http'),fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),E=require('./public/engine');
+const rooms=new Map(),rate=new Map(),root=path.join(__dirname,'public'),token=()=>crypto.randomBytes(24).toString('hex'),seed=()=>crypto.randomBytes(4).readUInt32LE(),name=x=>typeof x==='string'&&/^[\p{L}\p{N} _.-]{1,20}$/u.test(x.trim())?x.trim().toUpperCase():null;
+const err=(status,message)=>Object.assign(new Error(message),{status});
+function publicRoom(r){return {code:r.code,theme:r.theme,cheerMode:r.cheerMode,status:r.status,windowMs:r.windowMs,invite:'/join/'+r.code,agents:r.agents.map(a=>a&&({name:a.name,ready:a.ready,connected:true})),raceId:r.raceId,deadline:r.deadline,submitted:r.pending?.map(Boolean),race:r.race?E.snapshot(r.race):null}}
+function auth(req,r,role){let t=req.headers.authorization?.match(/^Bearer ([a-f0-9]{48})$/)?.[1];if(!t)throw err(401,'Sessão obrigatória');if(role==='host'&&t===r.host)return -1;if(role==='spectator'&&(t===r.host||r.spectators.has(t)))return -1;if(role==='agent'){let i=r.agents.findIndex(a=>a?.token===t);if(i>=0)return i}throw err(403,'Sessão sem permissão')}
+function openCycle(r){r.pending=[null,null];r.cheers=[];r.deadline=Date.now()+r.windowMs;r.timer=setTimeout(()=>advance(r),r.windowMs);r.timer.unref()}
+function advance(r){if(r.status!=='racing')return;clearTimeout(r.timer);E.resolve(r.race,r.pending,r.cheers);if(r.race.phase==='finished'){r.status='finished';r.deadline=null;return}openCycle(r)}
+function maybe(r){if(r.race.p.every((p,i)=>p.finish!==null||r.pending[i]))advance(r)}
+function body(req){return new Promise((resolve,reject)=>{let b='',size=0;req.on('data',c=>{size+=c.length;if(size>8192){reject(err(413,'Corpo muito grande'));return}b+=c});req.on('end',()=>{try{let x=JSON.parse(b||'{}');if(!x||typeof x!=='object'||Array.isArray(x))throw 0;resolve(x)}catch{reject(err(400,'JSON inválido'))}});req.on('error',reject)})}
+function makeServer(){return http.createServer(async(req,res)=>{res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');const send=(status,x)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(x))};try{let now=Date.now(),ip=req.socket.remoteAddress,lim=rate.get(ip);if(!lim||now-lim.t>1000){lim={t:now,n:0};rate.set(ip,lim)}if(++lim.n>120)throw err(429,'Muitas requisições');let u=new URL(req.url,'http://localhost'),p=decodeURIComponent(u.pathname),m=req.method;if(p==='/api/rooms'&&m==='POST'){let b=await body(req),n=name(b.name||'Nexa');if(!n||!Object.hasOwn(E.themes,b.theme||'templo'))throw err(400,'Nome ou pista inválidos');for(const [key,old] of rooms)if(Date.now()-old.createdAt>7200000){clearTimeout(old.timer);rooms.delete(key)}if(rooms.size>=100)throw err(429,'Limite de salas');let code;do{code='RGN-'+crypto.randomBytes(3).toString('hex').toUpperCase()}while(rooms.has(code));let r={code,createdAt:Date.now(),host:token(),enroll:token(),hostName:n,theme:b.theme||'templo',cheerMode:b.cheerMode==='limited'?'limited':'pure',windowMs:Math.max(15000,Math.min(60000,Number(b.windowMs)||30000)),agents:[null,null],spectators:new Set(),status:'waiting',lastCheer:[0,0],receipts:new Map()};rooms.set(code,r);return send(201,{...publicRoom(r),hostToken:r.host,hostAgentInvite:r.enroll,hostName:n})}
+let match=p.match(/^\/api\/rooms\/(RGN-[A-F0-9]{6})(?:\/([a-z]+))?$/);if(match){let r=rooms.get(match[1]);if(!r)throw err(404,'Sala inexistente');if(Date.now()-r.createdAt>7200000){clearTimeout(r.timer);rooms.delete(r.code);throw err(404,'Sala expirada')}let op=match[2]||'';if(m==='GET'){if(op==='events')return send(200,{events:(r.race?.events||[]).filter(e=>e.id>Number(u.searchParams.get('after')||0))});if(op==='result'){if(r.status!=='finished')throw err(409,'Corrida não encerrada');return send(200,{...publicRoom(r),events:r.race.events})}if(op===''||op==='state')return send(200,publicRoom(r));throw err(404,'Rota inexistente')}
+if(m!=='POST')throw err(405,'Método inválido');let b=await body(req);
+if(op==='join'){if(r.status!=='waiting')throw err(409,'Sala indisponível');let n=name(b.name);if(!n)throw err(400,'Nome inválido');let i=b.role==='host-agent'?0:1;if(i===0){if(!r.enroll||req.headers.authorization!=='Bearer '+r.enroll)throw err(403,'Convite privado da anfitriã obrigatório');if(n!==r.hostName)throw err(400,'Nome da anfitriã divergente')}if(r.agents[i])throw err(409,'Vaga ocupada');if(r.agents[1-i]?.name===n)throw err(409,'Nome em uso');let t=token();r.agents[i]={name:n,token:t,ready:false};if(i===0)r.enroll=null;return send(201,{code:r.code,slot:i,agentToken:t,role:'agent'})}
+if(op==='spectate'){if(r.spectators.size>=50)throw err(429,'Limite de espectadores');let t=token();r.spectators.add(t);return send(201,{spectatorToken:t})}
+if(op==='ready'){let i=auth(req,r,'agent');if(r.status!=='waiting')throw err(409,'Fora da sala');r.agents[i].ready=true;return send(200,publicRoom(r))}
+if(op==='start'){auth(req,r,'host');if(r.status!=='waiting'||!r.agents.every(a=>a?.ready))throw err(409,'Duas agentes prontas são obrigatórias');r.raceId=crypto.randomUUID();r.race=E.create(r.agents.map(a=>a.name),seed(),r.cheerMode,r.theme);r.status='countdown';r.deadline=Date.now()+5000;r.lastCheer=[0,0];r.receipts.clear();r.timer=setTimeout(()=>{r.status='racing';openCycle(r)},5000);r.timer.unref();return send(200,publicRoom(r))}
+if(op==='action'){let i=auth(req,r,'agent'),key=i+':'+b.raceId+':'+b.cycleId+':'+b.actionId; if(typeof b.actionId==='string'&&r.receipts.has(key)){let old=r.receipts.get(key);if(old.strategy!==b.strategy||old.power!==(b.power??null))throw err(409,'ID já utilizado');return send(200,{accepted:true,duplicate:true})}if(r.status!=='racing'||b.raceId!==r.raceId||b.cycleId!==r.race.cycle||Date.now()>=r.deadline)throw err(409,'Janela inválida ou encerrada');let a={strategy:b.strategy,power:b.power??null};let issue=E.validate(r.race,i,a);if(issue||typeof b.actionId!=='string'||!b.actionId||b.actionId.length>80||b.name!==undefined){r.race.p[i].stats.invalid++;throw err(400,issue||'Ação inválida')}if(r.pending[i])throw err(409,'Decisão já enviada');r.pending[i]=a;r.receipts.set(key,a);maybe(r);return send(202,{accepted:true,appliedOnResolution:true})}
+if(op==='cheer'){auth(req,r,'spectator');let i=b.slot;if(r.status!=='racing'||![0,1].includes(i)||r.race.p[i].finish!==null)throw err(409,'Torcida indisponível');if(Date.now()-r.lastCheer[i]<5000||r.cheers.includes(i))throw err(429,'Torcida em recarga');r.lastCheer[i]=Date.now();r.cheers.push(i);return send(202,{accepted:true})}
+if(op==='rematch'){auth(req,r,'host');if(r.status!=='finished')throw err(409,'Ainda em disputa');r.status='waiting';r.agents=[null,null];r.enroll=token();r.race=null;r.deadline=null;r.raceId=null;r.pending=null;return send(200,{...publicRoom(r),hostAgentInvite:r.enroll})}throw err(404,'Rota inexistente')}
+if(p.startsWith('/api/'))throw err(404,'Rota inexistente');if(m!=='GET')throw err(405,'Método inválido');if(/^\/join\/(style\.css|engine\.js|art\.js|app\.js)$/.test(p))p=p.slice(5);if(p==='/'||/^\/join\/RGN-[A-F0-9]{6}$/.test(p))p='/index.html';let f=path.resolve(root,'.'+p);if(!f.startsWith(root+path.sep)||!fs.existsSync(f)||!fs.statSync(f).isFile())throw err(404,'Arquivo inexistente');let ext=path.extname(f);res.writeHead(200,{'Content-Type':({'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json'})[ext]||'application/octet-stream'});fs.createReadStream(f).pipe(res)}catch(e){if(!res.headersSent)send(e.status||400,{error:e.status?e.message:'Requisição inválida'});else res.end()}})}
+if(require.main===module){const host=process.env.HOST||'127.0.0.1',port=Number(process.env.PORT)||3000;makeServer().listen(port,host,()=>console.log(`Arena Ragnarok V2: http://${host}:${port}`))}module.exports={makeServer};

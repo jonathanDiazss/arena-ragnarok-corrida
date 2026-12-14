@@ -1,81 +1,10 @@
-// Grava frames do jogo REAL (executa o mesmo JS do public/index.html)
-// registrando as operacoes de desenho do canvas, para rasterizar depois.
-// Uso: node tools/record-frames.js > frames.json
-const fs = require('fs');
-const path = require('path');
-const vm = require('vm');
-
-const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
-let code = html.match(/<script>([\s\S]*)<\/script>/)[1];
-code += '\nglobalThis.__game = { step, render, resetRace, cheer, startVs, get state(){return state;}, set state(v){state=v;}, get screen(){return screen;}, set screen(v){screen=v;}, set roomCodeShown(v){roomCodeShown=v;}, set rivalJoined(v){rivalJoined=v;}, get vsT(){return vsT;}, set vsT(v){vsT=v;} };';
-
-let ops = [];
-function makeCtx(){
-  const ctx = {
-    fillStyle:'#000', strokeStyle:'#000', lineWidth:1, font:'10px sans-serif',
-    textAlign:'left', shadowColor:'transparent', shadowBlur:0, globalAlpha:1,
-    _tx:0, _ty:0, _stack:[], _path:[],
-    save(){ this._stack.push([this._tx,this._ty,this.globalAlpha]); },
-    restore(){ const s=this._stack.pop(); if(s){ [this._tx,this._ty,this.globalAlpha]=s; } },
-    translate(x,y){ this._tx+=x; this._ty+=y; },
-    createLinearGradient(x0,y0,x1,y1){
-      const g = { __grad:true, x0:x0+this._tx, y0:y0+this._ty, x1:x1+this._tx, y1:y1+this._ty, stops:[] };
-      g.addColorStop = (o,c)=>g.stops.push([o,c]);
-      return g;
-    },
-    beginPath(){ this._path=[]; },
-    moveTo(x,y){ this._path.push(['M',x+this._tx,y+this._ty]); },
-    lineTo(x,y){ this._path.push(['L',x+this._tx,y+this._ty]); },
-    closePath(){ this._path.push(['Z']); },
-    arc(x,y,r){ this._path.push(['E',x+this._tx,y+this._ty,r,r]); },
-    ellipse(x,y,rx,ry){ this._path.push(['E',x+this._tx,y+this._ty,rx,ry]); },
-    roundRect(x,y,w,h,r){ this._path.push(['R',x+this._tx,y+this._ty,w,h,r]); },
-    fill(){ ops.push({t:'fill', path:this._path, style:this.fillStyle, alpha:this.globalAlpha, shadow:this.shadowBlur>0?this.shadowColor:null}); },
-    stroke(){ ops.push({t:'stroke', path:this._path, style:this.strokeStyle, w:this.lineWidth, alpha:this.globalAlpha, shadow:this.shadowBlur>0?this.shadowColor:null}); },
-    fillRect(x,y,w,h){ ops.push({t:'rect', x:x+this._tx,y:y+this._ty,w,h, style:this.fillStyle, alpha:this.globalAlpha}); },
-    strokeRect(x,y,w,h){ ops.push({t:'srect', x:x+this._tx,y:y+this._ty,w,h, style:this.strokeStyle, lw:this.lineWidth, alpha:this.globalAlpha}); },
-    fillText(text,x,y){ ops.push({t:'text', text:String(text), x:x+this._tx, y:y+this._ty, font:this.font, align:this.textAlign, style:this.fillStyle, alpha:this.globalAlpha}); },
-    measureText(text){
-      const size = parseFloat((this.font.match(/([\d.]+)px/)||[0,10])[1]);
-      return { width: String(text).length * size * 0.58 };
-    }
-  };
-  return ctx;
-}
-const ctx = makeCtx();
-function stubEl(id){
-  return { id, width:450, height:800, disabled:false, textContent:'', value:'templo',
-    getContext:()=>ctx, onclick:null, onchange:null, addEventListener:()=>{}, getBoundingClientRect:()=>({left:0,top:0,width:450,height:800}) };
-}
-const sandbox = {
-  console, URLSearchParams, Math, JSON,
-  document:{ getElementById:(id)=>stubEl(id) },
-  location:{ search:'?frame=0' },
-  performance:{ now:()=>0 },
-  setInterval:()=>0, addEventListener:()=>{}, requestAnimationFrame:()=>0
-};
-sandbox.globalThis = sandbox;
-vm.createContext(sandbox);
-vm.runInContext(code, sandbox);
-
-const game = sandbox.__game;
-const FPS = 15, DURATION = 32, STEP = 1/60;
-game.resetRace(); game.screen = 'lobby';
-const frames = [];
-let cheerDone = false;
-for(let f=0; f<FPS*DURATION; f++){
-  const t = f/FPS;
-  if(t >= 2.5 && t < 2.6){ game.roomCodeShown = 'RGN-7K2P'; game.rivalJoined = false; game.screen = 'room'; }
-  if(t >= 5 && t < 5.1) game.rivalJoined = true;
-  if(t >= 7 && t < 7.1){ game.resetRace(); game.startVs(); }
-  if(t >= 17 && t < 17.1) game.cheer(0);
-  if(t >= 24 && t < 24.1) game.cheer(0);
-  ops = [];
-  game.render();
-  frames.push(ops);
-  for(let s=0;s<60/FPS;s++){
-    if(game.screen === 'vs'){ game.vsT += STEP; if(game.vsT > 2.2){ game.screen = 'race'; game.state = 'count'; } }
-    else if(game.screen === 'race') game.step(STEP);
-  }
-}
-process.stdout.write(JSON.stringify({ fps:FPS, width:450, height:800, frames }));
+// Executa o renderer real V2 em Node, registra as operações Canvas. Não é captura de navegador.
+// node tools/record-frames.js > frames.json
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),E=require('../public/engine');
+const root=path.join(__dirname,'..','public'),source=fs.readFileSync(path.join(root,'app.js'),'utf8');
+const W=780,H=440;let ops=[];
+function ctx(){let state=[1,1,0,0],stack=[],p=[];const x=v=>v*state[0]+state[2],y=v=>v*state[1]+state[3];let c={fillStyle:'#000',strokeStyle:'#000',lineWidth:1,font:'12px sans-serif',textAlign:'left',beginPath(){p=[]},save(){stack.push([...state])},restore(){state=stack.pop()},setTransform(a,b,c,d,e,f){state=[a,d,e,f]},scale(a,b){state[0]*=a;state[1]*=b},translate(a,b){state[2]+=a*state[0];state[3]+=b*state[1]},moveTo(a,b){p.push(['M',x(a),y(b)])},lineTo(a,b){p.push(['L',x(a),y(b)])},closePath(){if(p[0]?.[0]==='M')p.push(['L',p[0][1],p[0][2]])},rect(a,b,w,h){p.push(['R',x(a),y(b),w*state[0],h*state[1],0])},roundRect(a,b,w,h,r){p.push(['R',x(a),y(b),w*state[0],h*state[1],r*state[0]])},ellipse(a,b,rx,ry){p.push(['E',x(a),y(b),rx*state[0],ry*state[1]])},fill(){ops.push({t:'fill',path:structuredClone(p),style:c.fillStyle})},stroke(){ops.push({t:'stroke',path:structuredClone(p),style:c.strokeStyle,w:c.lineWidth*state[0]})},fillRect(a,b,w,h){ops.push({t:'rect',x:x(a),y:y(b),w:w*state[0],h:h*state[1],style:c.fillStyle})},fillText(text,a,b){ops.push({t:'text',text:String(text),x:x(a),y:y(b),style:c.fillStyle,font:c.font.replace('700 ','bold '),align:c.textAlign})},createLinearGradient(a,b,d,e){let g={__grad:true,x0:x(a),y0:y(b),x1:x(d),y1:y(e),stops:[]};g.addColorStop=(t,col)=>g.stops.push([t,col]);return g}};return c}
+let clock=0,context=vm.createContext({E,devicePixelRatio:1,performance:{now:()=>clock},lastFx:[],palette:n=>n==='NEXA'?['#a78bfa','#4a327e','#3e2b70']:n==='ALBEDO'?['#f8c66c','#554522','#514325']:['#fb7185','#782d47','#5b263c']});
+vm.runInContext(fs.readFileSync(path.join(root,'art.js'),'utf8')+'\n'+source.slice(source.indexOf('function txt('),source.indexOf('let audio='))+'\nglobalThis.render=drawScene;',context);
+let frames=[];for(let theme of ['templo','forja','neon']){let r=E.create(['NEXA','EVE'],73,'pure',theme);for(let j=0;j<4;j++)E.resolve(r,r.p.map((p,i)=>E.bot(r,i)));let state=E.snapshot(r);context.lastFx=state.events.filter(e=>['raio','heal','block'].includes(e.type)).slice(-1).map(e=>({...e,wall:0}));ops=[];const c=ctx(),cv={width:W,height:H,getBoundingClientRect:()=>({width:W,height:H}),getContext:()=>c};context.render(cv,state);frames.push(ops.map(o=>{if(typeof o.style==='object'){o.style={...o.style};delete o.style.addColorStop}return o}));clock+=1000;}
+console.log(JSON.stringify({width:W,height:H,frames}));
